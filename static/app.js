@@ -15,11 +15,17 @@ let soundContext;
 const REMINDER_ENABLED_STORAGE_KEY = 'python-test-lab-reminder-enabled';
 const REMINDER_TIME_STORAGE_KEY = 'python-test-lab-reminder-time';
 const COMPILER_CODE_STORAGE_KEY = 'python-test-lab-compiler-code';
+const COMPILER_LIBRARIES_STORAGE_KEY = 'python-test-lab-compiler-libraries';
+const COMPILER_REQUIREMENTS_STORAGE_KEY = 'python-test-lab-compiler-requirements';
+const MAX_COMPILER_LIBRARIES = 10;
+const MAX_COMPILER_LIBRARY_SIZE = 100_000;
+const MAX_COMPILER_LIBRARIES_SIZE = 500_000;
 const IS_ANDROID_APP = Boolean(window.OFFLINE_MODE) || location.protocol === 'file:';
 let reminderEnabled = localStorage.getItem(REMINDER_ENABLED_STORAGE_KEY) === 'true';
 let reminderTime = localStorage.getItem(REMINDER_TIME_STORAGE_KEY) || '19:00';
 let compilerWorker;
 let compilerTimeout;
+let compilerLibraries = {};
 
 const escapeHtml = (value = '') => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;' })[char]);
 
@@ -591,6 +597,107 @@ print("Привет,", name)
 for number in range(1, 4):
     print(number, "в квадрате =", number ** 2)`;
 
+function validateCompilerLibraries(libraries) {
+  if (!libraries || typeof libraries !== 'object' || Array.isArray(libraries)) {
+    throw new Error('Список библиотек должен быть объектом модулей.');
+  }
+  const entries = Object.entries(libraries);
+  if (entries.length > MAX_COMPILER_LIBRARIES) {
+    throw new Error(`Можно добавить не более ${MAX_COMPILER_LIBRARIES} библиотек.`);
+  }
+  let totalSize = 0;
+  for (const [name, source] of entries) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+      throw new Error(`Недопустимое имя модуля: ${name}`);
+    }
+    if (['__proto__', 'constructor', 'prototype'].includes(name)) {
+      throw new Error(`Недопустимое имя модуля: ${name}`);
+    }
+    if (typeof source !== 'string' || !source.trim()) {
+      throw new Error(`Файл ${name}.py пустой или имеет неподдерживаемый формат.`);
+    }
+    const size = new TextEncoder().encode(source).byteLength;
+    if (size > MAX_COMPILER_LIBRARY_SIZE) {
+      throw new Error(`Файл ${name}.py превышает лимит 100 КБ.`);
+    }
+    totalSize += size;
+  }
+  if (totalSize > MAX_COMPILER_LIBRARIES_SIZE) {
+    throw new Error('Общий размер библиотек не должен превышать 500 КБ.');
+  }
+  return libraries;
+}
+
+function loadCompilerLibraries(status) {
+  const savedLibraries = localStorage.getItem(COMPILER_LIBRARIES_STORAGE_KEY);
+  if (savedLibraries === null) return {};
+  try {
+    return validateCompilerLibraries(JSON.parse(savedLibraries));
+  } catch (error) {
+    status.textContent = `Не удалось загрузить сохранённые библиотеки: ${error.message}`;
+    return {};
+  }
+}
+
+function renderCompilerLibraryList(list) {
+  list.replaceChildren();
+  for (const name of Object.keys(compilerLibraries).sort()) {
+    const item = document.createElement('li');
+    item.className = 'compiler-library-item';
+    const moduleName = document.createElement('code');
+    moduleName.textContent = name;
+    const removeButton = document.createElement('button');
+    removeButton.type = 'button';
+    removeButton.className = 'compiler-library-remove';
+    removeButton.dataset.removeLibrary = name;
+    removeButton.setAttribute('aria-label', `Удалить библиотеку ${name}`);
+    removeButton.textContent = 'Удалить';
+    item.append(moduleName, removeButton);
+    list.append(item);
+  }
+}
+
+function saveCompilerLibraries(libraries, list, status) {
+  try {
+    localStorage.setItem(COMPILER_LIBRARIES_STORAGE_KEY, JSON.stringify(libraries));
+  } catch (error) {
+    status.textContent = `Не удалось сохранить библиотеки: ${error.message}`;
+    return false;
+  }
+  compilerLibraries = libraries;
+  renderCompilerLibraryList(list);
+  return true;
+}
+
+async function addCompilerLibraries(files, list, status) {
+  if (!files.length) return;
+  const nextLibraries = { ...compilerLibraries };
+  try {
+    for (const file of files) {
+      if (!file.name.toLowerCase().endsWith('.py')) {
+        throw new Error(`${file.name}: выберите файл с расширением .py.`);
+      }
+      if (file.size > MAX_COMPILER_LIBRARY_SIZE) {
+        throw new Error(`${file.name}: размер файла больше 100 КБ.`);
+      }
+      const name = file.name.slice(0, -3);
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+        throw new Error(`${file.name}: имя модуля должно содержать латинские буквы, цифры и подчёркивания.`);
+      }
+      if (['__proto__', 'constructor', 'prototype'].includes(name)) {
+        throw new Error(`${file.name}: это имя зарезервировано.`);
+      }
+      nextLibraries[name] = await file.text();
+      validateCompilerLibraries(nextLibraries);
+    }
+  } catch (error) {
+    status.textContent = `Не удалось добавить библиотеки: ${error.message}`;
+    return;
+  }
+  if (!saveCompilerLibraries(nextLibraries, list, status)) return;
+  status.textContent = `Сохранено библиотек: ${Object.keys(compilerLibraries).length}. Импортируйте модуль по имени файла, например import helpers.`;
+}
+
 function renderCompiler() {
   stopPythonCompiler();
   app.innerHTML = `<p class="eyebrow">Python Test Lab / практика</p>
@@ -609,13 +716,48 @@ function renderCompiler() {
         <pre class="compiler-editor-highlight" aria-hidden="true"><code id="compiler-highlight-code"></code></pre>
         <textarea class="compiler-editor" id="compiler-editor" aria-label="Исходный код на Python" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" wrap="off"></textarea>
       </div>
+      <section class="compiler-libraries" aria-labelledby="compiler-libraries-title">
+        <div class="compiler-libraries-heading">
+          <div>
+            <h2 id="compiler-libraries-title">Сторонние библиотеки</h2>
+            <p>Добавьте совместимые Python-файлы и импортируйте их по имени. Поддерживаются чистые Python-модули; сетевые модули и пакеты с нативными расширениями недоступны.</p>
+          </div>
+          <button type="button" class="tool-button compiler-library-upload" id="compiler-library-upload">Добавить .py</button>
+          <input id="compiler-library-input" class="compiler-library-input" type="file" accept=".py,text/x-python,text/plain" multiple hidden>
+        </div>
+        <ul class="compiler-library-list" id="compiler-library-list" aria-label="Добавленные библиотеки"></ul>
+        <p class="compiler-library-status" id="compiler-library-status" role="status" aria-live="polite">Можно добавить до 10 модулей: не более 100 КБ на файл и 500 КБ суммарно.</p>
+        <div class="compiler-requirements">
+          <label for="compiler-requirements">Список зависимостей (формат requirements.txt)</label>
+          <textarea id="compiler-requirements" class="compiler-requirements-input" rows="4" maxlength="10000" spellcheck="false" placeholder="package==1.2.3"></textarea>
+          <p>Список сохраняется на этом устройстве, но pip-пакеты автоматически не устанавливаются. Для импорта используйте совместимые загруженные файлы .py.</p>
+          <p class="compiler-requirements-status" id="compiler-requirements-status" role="status" aria-live="polite">Одна зависимость на строку; версии можно указать как в requirements.txt.</p>
+        </div>
+      </section>
       <div class="compiler-output-panel">
         <div class="compiler-output-heading">
           <strong>Консоль</strong>
-          <button type="button" class="tool-button" id="compiler-clear">Очистить</button>
+          <div class="compiler-output-actions">
+            <button type="button" class="tool-button" id="compiler-preview-toggle" aria-expanded="false" aria-controls="compiler-preview">Веб-просмотр</button>
+            <button type="button" class="tool-button" id="compiler-clear">Очистить</button>
+          </div>
         </div>
         <pre class="compiler-output" id="compiler-output" role="status" aria-live="polite">Здесь появится результат выполнения.</pre>
       </div>
+      <section class="compiler-preview" id="compiler-preview" aria-labelledby="compiler-preview-title" hidden>
+        <div class="compiler-preview-heading">
+          <h2 id="compiler-preview-title">Окно веб-приложения</h2>
+          <button type="button" class="tool-button" id="compiler-preview-hide">Скрыть</button>
+        </div>
+        <label for="compiler-preview-url">Адрес запущенного веб-приложения</label>
+        <div class="compiler-preview-url-row">
+          <input id="compiler-preview-url" type="url" inputmode="url" placeholder="http://127.0.0.1:8001">
+          <button type="button" class="submit-button" id="compiler-preview-load">Показать</button>
+        </div>
+        <p class="compiler-preview-note">Для Flask/FastAPI сначала запустите сервер отдельно и укажите его URL. Tkinter создаёт нативные окна и не поддерживается браузерным интерпретатором. Если страница не открывается, сервер может запрещать встраивание через CSP или X-Frame-Options.</p>
+        <p class="compiler-preview-status" id="compiler-preview-status" role="status" aria-live="polite"></p>
+        <iframe id="compiler-preview-frame" class="compiler-preview-frame" title="Предпросмотр веб-приложения" sandbox="allow-scripts allow-forms" referrerpolicy="no-referrer" loading="lazy" hidden></iframe>
+      </section>
       <p class="compiler-note">Ограничение запуска — 2,5 секунды. Поддерживаются основные возможности Python; некоторые стандартные модули CPython могут отсутствовать.</p>
     </section>`;
 
@@ -623,8 +765,31 @@ function renderCompiler() {
   const output = document.querySelector('#compiler-output');
   const highlightedCode = document.querySelector('#compiler-highlight-code');
   const highlightLayer = highlightedCode.parentElement;
+  const libraryInput = document.querySelector('#compiler-library-input');
+  document.querySelector('#compiler-library-upload').addEventListener('click', () => libraryInput.click());
+  const libraryList = document.querySelector('#compiler-library-list');
+  const libraryStatus = document.querySelector('#compiler-library-status');
+  const requirementsInput = document.querySelector('#compiler-requirements');
+  const requirementsStatus = document.querySelector('#compiler-requirements-status');
+  const previewToggle = document.querySelector('#compiler-preview-toggle');
+  const previewPanel = document.querySelector('#compiler-preview');
+  const previewUrl = document.querySelector('#compiler-preview-url');
+  const previewFrame = document.querySelector('#compiler-preview-frame');
+  const previewStatus = document.querySelector('#compiler-preview-status');
+  if (IS_ANDROID_APP) previewToggle.hidden = true;
   const savedCode = localStorage.getItem(COMPILER_CODE_STORAGE_KEY);
   editor.value = savedCode === null ? COMPILER_STARTER_CODE : savedCode;
+  requirementsInput.value = localStorage.getItem(COMPILER_REQUIREMENTS_STORAGE_KEY) || '';
+  compilerLibraries = loadCompilerLibraries(libraryStatus);
+  renderCompilerLibraryList(libraryList);
+  requirementsInput.addEventListener('input', () => {
+    try {
+      localStorage.setItem(COMPILER_REQUIREMENTS_STORAGE_KEY, requirementsInput.value);
+      requirementsStatus.textContent = 'Список зависимостей сохранён на этом устройстве.';
+    } catch (error) {
+      requirementsStatus.textContent = `Не удалось сохранить список: ${error.message}`;
+    }
+  });
   const updateHighlight = () => {
     highlightedCode.innerHTML = Prism.highlight(editor.value, Prism.languages.python, 'python');
     highlightLayer.scrollTop = editor.scrollTop;
@@ -636,6 +801,22 @@ function renderCompiler() {
     updateHighlight();
   });
   editor.addEventListener('scroll', updateHighlight);
+  libraryInput.addEventListener('change', async () => {
+    const files = Array.from(libraryInput.files || []);
+    libraryInput.value = '';
+    await addCompilerLibraries(files, libraryList, libraryStatus);
+  });
+  libraryList.addEventListener('click', (event) => {
+    const removeButton = event.target instanceof Element
+      ? event.target.closest('[data-remove-library]')
+      : null;
+    if (!removeButton) return;
+    const nextLibraries = { ...compilerLibraries };
+    delete nextLibraries[removeButton.dataset.removeLibrary];
+    if (saveCompilerLibraries(nextLibraries, libraryList, libraryStatus)) {
+      libraryStatus.textContent = `Библиотека ${removeButton.dataset.removeLibrary} удалена.`;
+    }
+  });
   editor.addEventListener('keydown', (event) => {
     if (event.key === 'Tab') {
       event.preventDefault();
@@ -655,6 +836,34 @@ function renderCompiler() {
   });
   document.querySelector('#compiler-clear').addEventListener('click', () => {
     output.textContent = '';
+  });
+  previewToggle.addEventListener('click', () => {
+    previewPanel.hidden = false;
+    previewToggle.setAttribute('aria-expanded', 'true');
+    previewUrl.focus();
+  });
+  document.querySelector('#compiler-preview-hide').addEventListener('click', () => {
+    previewPanel.hidden = true;
+    previewToggle.setAttribute('aria-expanded', 'false');
+    previewStatus.textContent = '';
+    previewFrame.removeAttribute('src');
+    previewFrame.hidden = true;
+  });
+  document.querySelector('#compiler-preview-load').addEventListener('click', () => {
+    let url;
+    try {
+      url = new URL(previewUrl.value.trim());
+    } catch {
+      previewStatus.textContent = 'Введите полный адрес, начинающийся с http:// или https://.';
+      return;
+    }
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
+      previewStatus.textContent = 'Разрешены только адреса http:// и https:// без имени пользователя и пароля.';
+      return;
+    }
+    previewFrame.src = url.href;
+    previewFrame.hidden = false;
+    previewStatus.textContent = 'Отправлен запрос на загрузку страницы. Если окно пустое, проверьте URL и разрешение сервера на встраивание.';
   });
   document.querySelector('#compiler-run').addEventListener('click', runPythonCode);
   const backButton = document.querySelector('#compiler-back');
@@ -693,8 +902,8 @@ function runPythonCode() {
 
   stopPythonCompiler();
   const workerUrl = IS_ANDROID_APP
-    ? new URL('python-runner-worker.js', location.href)
-    : new URL('/static/python-runner-worker.js', location.origin);
+    ? new URL('python-runner-worker.js?v=20261128-third-party-libraries', location.href)
+    : new URL('/static/python-runner-worker.js?v=20261128-third-party-libraries', location.origin);
   try {
     compilerWorker = new Worker(workerUrl);
   } catch (error) {
@@ -725,7 +934,7 @@ function runPythonCode() {
     output.textContent = 'Превышено время запуска (2,5 секунды). Проверьте код и попробуйте снова.';
     runButton.disabled = false;
   }, 3000);
-  worker.postMessage({ code: editor.value });
+  worker.postMessage({ code: editor.value, libraries: compilerLibraries });
 }
 
 function renderHelp() {
@@ -744,6 +953,9 @@ function renderHelp() {
         <li>Во вкладке «Тесты» выберите тему и уровень, затем отметьте ответы или заполните письменное задание.</li>
         <li>Для письменного задания можно переключаться между текстом и редактором Python, а также загрузить файл <code>.py</code>.</li>
         <li>Во вкладке «Код» можно запускать свои программы Python; черновик редактора сохраняется в браузере.</li>
+        <li>В компиляторе можно добавить до 10 совместимых чистых Python-файлов <code>.py</code> (по 100 КБ, всего до 500 КБ) и импортировать их по имени файла. Модули с сетевым доступом и нативными расширениями не поддерживаются.</li>
+        <li>Поле зависимостей принимает список в формате <code>requirements.txt</code> и сохраняет его локально, но не устанавливает pip-пакеты.</li>
+        <li>Кнопка «Веб-просмотр» открывает страницу по введённому URL. Flask/FastAPI нужно запустить отдельно; Tkinter-окна в браузере не отображаются.</li>
         <li>Нажмите «Проверить тест», чтобы увидеть результат, разбор ответов и оценку.</li>
         <li>Во вкладке «Теория» изучайте материалы по порядку. Следующие темы открываются после прохождения предыдущих тестов; результаты доступны в «Статистике».</li>
       </ol>
@@ -755,6 +967,9 @@ function renderHelp() {
         <li>Тесты, материалы и проверка ответов работают без интернета. Прогресс хранится локально на устройстве.</li>
         <li>Письменное решение можно набрать в приложении или выбрать файл <code>.py</code> на устройстве.</li>
         <li>Во вкладке «Код» можно редактировать и запускать Python-программы; черновик остаётся на устройстве.</li>
+        <li>В компиляторе можно добавить до 10 совместимых чистых Python-файлов <code>.py</code> (по 100 КБ, всего до 500 КБ) и импортировать их по имени файла. Модули с сетевым доступом и нативными расширениями не поддерживаются.</li>
+        <li>Поле зависимостей принимает список в формате <code>requirements.txt</code> и сохраняет его на устройстве, но не устанавливает pip-пакеты.</li>
+        <li>Офлайн-компилятор Android не запускает веб-серверы и нативные Tkinter-окна; веб-просмотр доступен в браузерной версии.</li>
         <li>Нажмите значок колокольчика, чтобы включить ежедневное напоминание и выбрать время. Разрешите уведомления в системном запросе Android.</li>
         <li>Мобильные результаты хранятся отдельно от веб-аккаунта и не синхронизируются между устройствами.</li>
       </ol>

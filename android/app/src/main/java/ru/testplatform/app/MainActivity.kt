@@ -100,6 +100,9 @@ class MainActivity : Activity() {
                     addCategory(Intent.CATEGORY_OPENABLE)
                     type = "*/*"
                     putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("text/x-python", "text/plain"))
+                    if (fileChooserParams.mode == FileChooserParams.MODE_OPEN_MULTIPLE) {
+                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    }
                 }
                 startActivityForResult(intent, REQUEST_FILE)
                 return true
@@ -229,7 +232,9 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQUEST_FILE) {
             val selectedFiles = if (resultCode == Activity.RESULT_OK) {
-                data?.data?.let { arrayOf(it) }
+                data?.clipData?.let { clipData ->
+                    Array(clipData.itemCount) { index -> clipData.getItemAt(index).uri }
+                } ?: data?.data?.let { arrayOf(it) }
             } else {
                 null
             }
