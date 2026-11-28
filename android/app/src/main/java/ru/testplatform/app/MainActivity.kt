@@ -19,6 +19,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.webkit.WebViewAssetLoader
+import java.io.ByteArrayInputStream
 import org.json.JSONException
 import org.json.JSONObject
 import org.json.JSONTokener
@@ -27,6 +28,8 @@ class MainActivity : Activity() {
     private lateinit var webView: WebView
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
     private var pendingReminder: ReminderSettings? = null
+    @Volatile
+    private var previewOrigin: Uri? = null
     private val webStoragePreferences by lazy {
         getSharedPreferences(WEB_STORAGE_PREFERENCES, MODE_PRIVATE)
     }
@@ -67,14 +70,29 @@ class MainActivity : Activity() {
                 view: WebView?,
                 request: WebResourceRequest,
             ): WebResourceResponse? {
-                return assetLoader.shouldInterceptRequest(request.url)
+                val localAsset = assetLoader.shouldInterceptRequest(request.url)
+                if (localAsset != null) return localAsset
+                if (request.url.scheme != "http" && request.url.scheme != "https") return null
+                if (isAllowedPreviewUrl(request.url)) return null
+                return WebResourceResponse(
+                    "text/plain",
+                    "UTF-8",
+                    403,
+                    "Blocked",
+                    emptyMap(),
+                    ByteArrayInputStream("Only the active preview origin is available.".toByteArray()),
+                )
             }
 
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest): Boolean {
                 val uri = request.url
                 if (uri.scheme != REMINDER_SCHEME) return false
-                if (!request.isForMainFrame || uri.host != REMINDER_HOST) return true
-                handleReminderRequest(uri)
+                if (!request.isForMainFrame) return true
+                when (uri.host) {
+                    REMINDER_HOST -> handleReminderRequest(uri)
+                    PREVIEW_HOST -> handlePreviewRequest(uri)
+                    else -> return true
+                }
                 return true
             }
 
@@ -149,6 +167,7 @@ class MainActivity : Activity() {
             "false" -> false
             else -> null
         }
+
         val hour = uri.getQueryParameter("hour")?.toIntOrNull()
         val minute = uri.getQueryParameter("minute")?.toIntOrNull()
         if (enabled == null || hour == null || hour !in 0..23 || minute == null || minute !in 0..59) {
@@ -170,6 +189,78 @@ class MainActivity : Activity() {
         }
         saveReminder(settings)
         notifyReminderResult(true, settings, if (enabled) "Напоминание включено." else "Напоминания отключены.")
+    }
+
+    private fun handlePreviewRequest(uri: Uri) {
+        when (uri.getQueryParameter("enabled")) {
+            "false" -> {
+                disablePreviewNetwork()
+            }
+            "true" -> {
+                val origin = parsePreviewOrigin(uri.getQueryParameter("origin"))
+                if (origin == null || origin.host == Uri.parse(APP_ASSET_URL).host) {
+                    disablePreviewNetwork()
+                    Log.e(TAG, "Rejected an invalid web preview origin.")
+                    webView.evaluateJavascript(
+                        "window.dispatchEvent(new Event('android-preview-network-error'))",
+                        null,
+                    )
+                    return
+                }
+                previewOrigin = origin
+                webView.settings.blockNetworkLoads = false
+                webView.settings.mixedContentMode = if (origin.scheme == "http") {
+                    WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                } else {
+                    WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                }
+                webView.evaluateJavascript(
+                    "window.dispatchEvent(new Event('android-preview-network-ready'))",
+                    null,
+                )
+            }
+            else -> {
+                disablePreviewNetwork()
+                Log.e(TAG, "Rejected an invalid web preview network request.")
+                webView.evaluateJavascript(
+                    "window.dispatchEvent(new Event('android-preview-network-error'))",
+                    null,
+                )
+            }
+        }
+    }
+
+    private fun disablePreviewNetwork() {
+        previewOrigin = null
+        webView.settings.blockNetworkLoads = true
+        webView.settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+    }
+
+    private fun parsePreviewOrigin(rawOrigin: String?): Uri? {
+        if (rawOrigin.isNullOrBlank()) return null
+        val origin = Uri.parse(rawOrigin)
+        if (origin.scheme != "http" && origin.scheme != "https") return null
+        if (origin.host.isNullOrBlank() || origin.userInfo != null) return null
+        if (!origin.path.isNullOrEmpty() && origin.path != "/") return null
+        if (origin.query != null || origin.fragment != null) return null
+        if (origin.port != -1 && origin.port !in 1..65535) return null
+        return origin
+    }
+
+    private fun isAllowedPreviewUrl(url: Uri): Boolean {
+        val allowedOrigin = previewOrigin ?: return false
+        return url.scheme == allowedOrigin.scheme
+            && url.host.equals(allowedOrigin.host, ignoreCase = true)
+            && effectivePort(url) == effectivePort(allowedOrigin)
+    }
+
+    private fun effectivePort(uri: Uri): Int {
+        if (uri.port != -1) return uri.port
+        return when (uri.scheme) {
+            "http" -> 80
+            "https" -> 443
+            else -> -1
+        }
     }
 
     private fun saveReminder(settings: ReminderSettings) {
@@ -260,6 +351,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         fileChooserCallback?.onReceiveValue(null)
         fileChooserCallback = null
+        if (::webView.isInitialized) disablePreviewNetwork()
         webView.destroy()
         super.onDestroy()
     }
@@ -277,6 +369,7 @@ class MainActivity : Activity() {
         const val REQUEST_NOTIFICATIONS = 1002
         const val REMINDER_SCHEME = "python-test-lab"
         const val REMINDER_HOST = "reminder"
+        const val PREVIEW_HOST = "preview"
     }
 
     private data class ReminderSettings(val enabled: Boolean, val hour: Int, val minute: Int)

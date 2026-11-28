@@ -26,6 +26,7 @@ let reminderTime = localStorage.getItem(REMINDER_TIME_STORAGE_KEY) || '19:00';
 let compilerWorker;
 let compilerTimeout;
 let compilerLibraries = {};
+let compilerPreviewHandshakeCleanup;
 
 const escapeHtml = (value = '') => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;' })[char]);
 
@@ -197,13 +198,34 @@ function setAppRoute(route, replace = false) {
 }
 
 function navigateApp(route, render, replace = false) {
-  if (route.view !== 'compiler') stopPythonCompiler();
+  if (route.view !== 'compiler') {
+    stopPythonCompiler();
+    if (compilerPreviewHandshakeCleanup) {
+      compilerPreviewHandshakeCleanup();
+      compilerPreviewHandshakeCleanup = null;
+    }
+    setAndroidPreviewNetwork(false);
+  }
   setAppRoute(route, replace);
   render();
 }
 
+function setAndroidPreviewNetwork(enabled, origin = '') {
+  if (!IS_ANDROID_APP || location.hostname !== 'appassets.androidplatform.net') return;
+  const parameters = new URLSearchParams({ enabled: String(enabled) });
+  if (origin) parameters.set('origin', origin);
+  location.href = `python-test-lab://preview?${parameters.toString()}`;
+}
+
 async function restoreAppRoute(route) {
-  if (route.view !== 'compiler') stopPythonCompiler();
+  if (route.view !== 'compiler') {
+    stopPythonCompiler();
+    if (compilerPreviewHandshakeCleanup) {
+      compilerPreviewHandshakeCleanup();
+      compilerPreviewHandshakeCleanup = null;
+    }
+    setAndroidPreviewNetwork(false);
+  }
   if (route.view === 'help') {
     renderHelp();
   } else if (route.view === 'compiler') {
@@ -699,7 +721,12 @@ async function addCompilerLibraries(files, list, status) {
 }
 
 function renderCompiler() {
+  if (compilerPreviewHandshakeCleanup) {
+    compilerPreviewHandshakeCleanup();
+    compilerPreviewHandshakeCleanup = null;
+  }
   stopPythonCompiler();
+  setAndroidPreviewNetwork(false);
   app.innerHTML = `<p class="eyebrow">Python Test Lab / практика</p>
     ${currentUser ? `${renderAccountBar(currentUser.username)}${renderWorkspaceTabs('compiler')}` : '<button class="article-back" id="compiler-back"><span class="button-arrow" aria-hidden="true">←</span> Ко входу</button>'}
     <h1>Python-компилятор</h1>
@@ -754,7 +781,7 @@ function renderCompiler() {
           <input id="compiler-preview-url" type="url" inputmode="url" placeholder="http://127.0.0.1:8001">
           <button type="button" class="submit-button" id="compiler-preview-load">Показать</button>
         </div>
-        <p class="compiler-preview-note">Для Flask/FastAPI сначала запустите сервер отдельно и укажите его URL. Tkinter создаёт нативные окна и не поддерживается браузерным интерпретатором. Если страница не открывается, сервер может запрещать встраивание через CSP или X-Frame-Options.</p>
+        <p class="compiler-preview-note">Для Flask/FastAPI сначала запустите сервер отдельно и укажите его URL. Tkinter создаёт нативные окна и не поддерживается браузерным интерпретатором. На Android предпросмотр требует сеть и временно разрешает запросы только к указанному origin (протоколу, хосту и порту).</p>
         <p class="compiler-preview-status" id="compiler-preview-status" role="status" aria-live="polite"></p>
         <iframe id="compiler-preview-frame" class="compiler-preview-frame" title="Предпросмотр веб-приложения" sandbox="allow-scripts allow-forms" referrerpolicy="no-referrer" loading="lazy" hidden></iframe>
       </section>
@@ -776,7 +803,21 @@ function renderCompiler() {
   const previewUrl = document.querySelector('#compiler-preview-url');
   const previewFrame = document.querySelector('#compiler-preview-frame');
   const previewStatus = document.querySelector('#compiler-preview-status');
-  if (IS_ANDROID_APP) previewToggle.hidden = true;
+  let previewHandshakeTimeout;
+  let previewReadyHandler;
+  let previewErrorHandler;
+  const clearPreviewHandshake = () => {
+    if (previewHandshakeTimeout) clearTimeout(previewHandshakeTimeout);
+    if (previewReadyHandler) window.removeEventListener('android-preview-network-ready', previewReadyHandler);
+    if (previewErrorHandler) window.removeEventListener('android-preview-network-error', previewErrorHandler);
+    previewHandshakeTimeout = null;
+    previewReadyHandler = null;
+    previewErrorHandler = null;
+    if (compilerPreviewHandshakeCleanup === clearPreviewHandshake) {
+      compilerPreviewHandshakeCleanup = null;
+    }
+  };
+  compilerPreviewHandshakeCleanup = clearPreviewHandshake;
   const savedCode = localStorage.getItem(COMPILER_CODE_STORAGE_KEY);
   editor.value = savedCode === null ? COMPILER_STARTER_CODE : savedCode;
   requirementsInput.value = localStorage.getItem(COMPILER_REQUIREMENTS_STORAGE_KEY) || '';
@@ -843,11 +884,13 @@ function renderCompiler() {
     previewUrl.focus();
   });
   document.querySelector('#compiler-preview-hide').addEventListener('click', () => {
+    clearPreviewHandshake();
     previewPanel.hidden = true;
     previewToggle.setAttribute('aria-expanded', 'false');
     previewStatus.textContent = '';
     previewFrame.removeAttribute('src');
     previewFrame.hidden = true;
+    setAndroidPreviewNetwork(false);
   });
   document.querySelector('#compiler-preview-load').addEventListener('click', () => {
     let url;
@@ -861,9 +904,36 @@ function renderCompiler() {
       previewStatus.textContent = 'Разрешены только адреса http:// и https:// без имени пользователя и пароля.';
       return;
     }
-    previewFrame.src = url.href;
-    previewFrame.hidden = false;
-    previewStatus.textContent = 'Отправлен запрос на загрузку страницы. Если окно пустое, проверьте URL и разрешение сервера на встраивание.';
+    if (url.origin === location.origin) {
+      previewStatus.textContent = 'Укажите адрес отдельного приложения, а не текущей страницы.';
+      return;
+    }
+    previewStatus.textContent = 'Подготавливаем веб-просмотр...';
+    const showPreview = () => {
+      previewFrame.src = url.href;
+      previewFrame.hidden = false;
+      previewStatus.textContent = 'Отправлен запрос на загрузку. Если окно пустое, проверьте доступность сервера и разрешение на встраивание.';
+    };
+    if (IS_ANDROID_APP && location.hostname === 'appassets.androidplatform.net') {
+      clearPreviewHandshake();
+      previewReadyHandler = () => {
+        clearPreviewHandshake();
+        showPreview();
+      };
+      previewErrorHandler = () => {
+        clearPreviewHandshake();
+        previewStatus.textContent = 'Не удалось разрешить сеть для предпросмотра.';
+      };
+      window.addEventListener('android-preview-network-ready', previewReadyHandler, { once: true });
+      window.addEventListener('android-preview-network-error', previewErrorHandler, { once: true });
+      previewHandshakeTimeout = setTimeout(() => {
+        clearPreviewHandshake();
+        previewStatus.textContent = 'Не получен ответ от Android WebView. Повторите попытку.';
+      }, 3000);
+      setAndroidPreviewNetwork(true, url.origin);
+    } else {
+      showPreview();
+    }
   });
   document.querySelector('#compiler-run').addEventListener('click', runPythonCode);
   const backButton = document.querySelector('#compiler-back');
@@ -969,7 +1039,7 @@ function renderHelp() {
         <li>Во вкладке «Код» можно редактировать и запускать Python-программы; черновик остаётся на устройстве.</li>
         <li>В компиляторе можно добавить до 10 совместимых чистых Python-файлов <code>.py</code> (по 100 КБ, всего до 500 КБ) и импортировать их по имени файла. Модули с сетевым доступом и нативными расширениями не поддерживаются.</li>
         <li>Поле зависимостей принимает список в формате <code>requirements.txt</code> и сохраняет его на устройстве, но не устанавливает pip-пакеты.</li>
-        <li>Офлайн-компилятор Android не запускает веб-серверы и нативные Tkinter-окна; веб-просмотр доступен в браузерной версии.</li>
+        <li>Офлайн-компилятор Android не запускает веб-серверы и нативные Tkinter-окна. Для просмотра отдельно запущенного веб-сервера введите URL; пока окно открыто, сетевые запросы ограничены его origin.</li>
         <li>Нажмите значок колокольчика, чтобы включить ежедневное напоминание и выбрать время. Разрешите уведомления в системном запросе Android.</li>
         <li>Мобильные результаты хранятся отдельно от веб-аккаунта и не синхронизируются между устройствами.</li>
       </ol>
